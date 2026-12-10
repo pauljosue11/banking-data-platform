@@ -21,9 +21,12 @@ flowchart TD
     L --> N[Feature Engineering]
     N --> O[BigQuery ML]
     O --> P[Transaction Segmentation]
-    W[Cloud Workflows] -.-> J
-    W -.-> N
-    S[Cloud Scheduler] --> W
+    W[Batch Workflow] -.-> J
+    X[ML Workflow] -.-> N
+    S[Cloud Scheduler - Paused] --> W
+    R[BigQuery Job History] --> T[FinOps Engine]
+    T --> U[Cost Monitoring]
+    U --> V[Looker Studio]
 ```
 
 ## Technology Stack
@@ -91,9 +94,17 @@ Functional engineering laboratory using synthetic data.
 - Machine learning performs segmentation, not fraud detection.
 - Scheduler is configured and paused.
 - Dataplex discovery is disabled.
-- GitHub Actions remote execution is pending.
+- GitHub Actions structural CI checks passed.
 - Full infrastructure provisioning and CD are pending.
-- FinOps source code inclusion is pending.
+- Original FinOps engine recovered and parameterized.
+- Functional validation in a new GCP environment is pending.
+- FinOps scheduled queries are disabled.
+
+## Technical Documentation
+
+- [FinOps Architecture](docs/finops/README.md)
+- [FinOps SQL Engine](sql/finops/03B_finops_engine.sql)
+- [Laboratory Results](docs/evidence/README.md)
 
 ## Author
 
