@@ -58,5 +58,8 @@ flowchart LR
 Cost estimates are based on BigQuery query consumption.
 They do not represent the complete Google Cloud invoice.
 
-The original FinOps SQL implementation is pending
-inclusion in this repository.
+The original FinOps SQL implementation was recovered from BigQuery execution history and parameterized.
+
+Source: [FinOps SQL Engine](../../sql/finops/03B_finops_engine.sql)
+
+The parameterized version has not yet been functionally validated in a new GCP environment.
