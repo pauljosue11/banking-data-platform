@@ -1,0 +1,41 @@
+name: Data Platform CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    env:
+      GCP_PROJECT_ID: example-project
+      GCP_PROJECT_NUMBER: "123456789012"
+      GCS_BUCKET: example-banking-bucket
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Render configuration
+        run: python scripts/render_config.py
+
+      - name: Validate Python syntax
+        run: python -m compileall -q build/src scripts
+
+      - name: Validate workflow JSON
+        run: |
+          for file in build/orchestration/*.json; do
+            python -m json.tool "$file" > /dev/null
+          done
+
+      - name: Run automated tests
+        run: python -m unittest discover -s tests -v

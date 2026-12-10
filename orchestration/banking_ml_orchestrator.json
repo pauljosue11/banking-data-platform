@@ -1,0 +1,113 @@
+{
+  "main": {
+    "steps": [
+      {
+        "preparar_features": {
+          "call": "googleapis.bigquery.v2.jobs.insert",
+          "args": {
+            "projectId": "${GCP_PROJECT_ID}",
+            "body": {
+              "jobReference": {
+                "location": "US"
+              },
+              "configuration": {
+                "query": {
+                  "query": "\n-- Identificar consumo para nuestro motor FinOps\nSET @@query_label = 'pipeline:banking_ml';\n\n-- Crear tabla de caracter\u00edsticas para Machine Learning\nCREATE OR REPLACE TABLE\n`${GCP_PROJECT_ID}.banking_lab.ml_transaction_features` AS\n\nSELECT\n    transaction_id,\n\n    -- Convertir monto a formato num\u00e9rico para ML\n    CAST(amount AS FLOAT64) AS amount,\n\n    -- Extraer hora de la transacci\u00f3n en Per\u00fa\n    EXTRACT(\n        HOUR FROM transaction_date\n        AT TIME ZONE 'America/Lima'\n    ) AS transaction_hour,\n\n    -- Extraer d\u00eda de la semana\n    EXTRACT(\n        DAYOFWEEK FROM transaction_date\n        AT TIME ZONE 'America/Lima'\n    ) AS day_of_week,\n\n    -- Variables categ\u00f3ricas\n    transaction_type,\n    currency\n\nFROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n\nWHERE amount > 0;\n\n-- Validar cantidad de registros preparados\nSELECT COUNT(*) AS total_features\nFROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_features`;\n\n-- Visualizar una muestra\nSELECT *\nFROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_features`\nLIMIT 10;\n\n",
+                  "useLegacySql": false
+                }
+              }
+            }
+          },
+          "result": "job_result"
+        }
+      },
+      {
+        "validar_preparar_features": {
+          "switch": [
+            {
+              "condition": "${\"errorResult\" in job_result.status}",
+              "raise": "${job_result.status.errorResult}"
+            }
+          ]
+        }
+      },
+      {
+        "evaluar_modelo": {
+          "call": "googleapis.bigquery.v2.jobs.insert",
+          "args": {
+            "projectId": "${GCP_PROJECT_ID}",
+            "body": {
+              "jobReference": {
+                "location": "US"
+              },
+              "configuration": {
+                "query": {
+                  "query": "\nSET @@query_label = 'pipeline:banking_ml';\n\n-- Evaluar la calidad del agrupamiento\nSELECT *\nFROM ML.EVALUATE(\n    MODEL `${GCP_PROJECT_ID}.banking_lab.transaction_segmentation`\n);\n\n-- Consultar las caracter\u00edsticas centrales de cada grupo\nSELECT *\nFROM ML.CENTROIDS(\n    MODEL `${GCP_PROJECT_ID}.banking_lab.transaction_segmentation`\n)\nORDER BY centroid_id, feature;\n\n",
+                  "useLegacySql": false
+                }
+              }
+            }
+          },
+          "result": "job_result"
+        }
+      },
+      {
+        "validar_evaluar_modelo": {
+          "switch": [
+            {
+              "condition": "${\"errorResult\" in job_result.status}",
+              "raise": "${job_result.status.errorResult}"
+            }
+          ]
+        }
+      },
+      {
+        "generar_predicciones": {
+          "call": "googleapis.bigquery.v2.jobs.insert",
+          "args": {
+            "projectId": "${GCP_PROJECT_ID}",
+            "body": {
+              "jobReference": {
+                "location": "US"
+              },
+              "configuration": {
+                "query": {
+                  "query": "\nSET @@query_label = 'pipeline:banking_ml';\n\n-- Generar y almacenar las predicciones\nCREATE OR REPLACE TABLE\n`${GCP_PROJECT_ID}.banking_lab.ml_transaction_predictions` AS\n\nSELECT *\nFROM ML.PREDICT(\n    MODEL `${GCP_PROJECT_ID}.banking_lab.transaction_segmentation`,\n\n    -- Datos que ser\u00e1n clasificados por el modelo\n    (\n        SELECT\n            transaction_id,\n            amount,\n            transaction_type,\n            currency\n        FROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_features`\n    )\n);\n\n-- Analizar el comportamiento de cada segmento\nSELECT\n    centroid_id AS segmento,\n    currency AS moneda,\n    COUNT(*) AS total_transacciones,\n    ROUND(AVG(amount), 2) AS monto_promedio,\n    ROUND(MIN(amount), 2) AS monto_minimo,\n    ROUND(MAX(amount), 2) AS monto_maximo\n\nFROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_predictions`\n\nGROUP BY segmento, moneda\nORDER BY segmento, moneda;\n\n-- Validar que todas las transacciones fueron clasificadas\nASSERT (\n    SELECT COUNT(*)\n    FROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_predictions`\n) = (\n    SELECT COUNT(*)\n    FROM `${GCP_PROJECT_ID}.banking_lab.ml_transaction_features`\n) AS 'ERROR: PREDICCIONES INCOMPLETAS';\n\n",
+                  "useLegacySql": false
+                }
+              }
+            }
+          },
+          "result": "job_result"
+        }
+      },
+      {
+        "validar_generar_predicciones": {
+          "switch": [
+            {
+              "condition": "${\"errorResult\" in job_result.status}",
+              "raise": "${job_result.status.errorResult}"
+            }
+          ]
+        }
+      },
+      {
+        "registrar_exito": {
+          "call": "sys.log",
+          "args": {
+            "text": "Pipeline ML ejecutado correctamente",
+            "severity": "INFO"
+          }
+        }
+      },
+      {
+        "finalizar": {
+          "return": {
+            "pipeline": "banking_ml",
+            "status": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

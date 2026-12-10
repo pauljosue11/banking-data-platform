@@ -1,0 +1,92 @@
+{
+  "main": {
+    "steps": [
+      {
+        "inicio": {
+          "call": "sys.log",
+          "args": {
+            "text": "Iniciando pipeline bancario",
+            "severity": "INFO"
+          }
+        }
+      },
+      {
+        "procesar_batch": {
+          "call": "googleapis.bigquery.v2.jobs.insert",
+          "args": {
+            "projectId": "${GCP_PROJECT_ID}",
+            "body": {
+              "jobReference": {
+                "location": "US"
+              },
+              "configuration": {
+                "query": {
+                  "query": "\n-- Identificar este pipeline para nuestro motor FinOps\nSET @@query_label = 'pipeline:banking_batch';\n\n-- 1. MOTOR DE CALIDAD\n-- Clasificar registros correctos e incorrectos\n\nCREATE OR REPLACE TABLE\n`${GCP_PROJECT_ID}.banking_lab.quality_transactions` AS\n\nWITH validated AS (\n\n    SELECT *,\n        CASE\n            WHEN transaction_id IS NULL\n                THEN 'ID_INVALIDO'\n\n            WHEN customer_id IS NULL\n                 OR TRIM(customer_id) = ''\n                THEN 'CLIENTE_INVALIDO'\n\n            WHEN amount IS NULL OR amount <= 0\n                THEN 'MONTO_INVALIDO'\n\n            WHEN currency IS NULL\n                 OR currency NOT IN ('PEN', 'USD')\n                THEN 'MONEDA_INVALIDA'\n\n            WHEN transaction_date IS NULL\n                THEN 'FECHA_INVALIDA'\n\n            ELSE NULL\n        END AS quality_error\n\n    FROM `${GCP_PROJECT_ID}.banking_lab.bronze_transactions`\n),\n\nranked AS (\n\n    SELECT *,\n\n        -- Identificar duplicados por ID de transacci\u00f3n\n        ROW_NUMBER() OVER (\n            PARTITION BY transaction_id\n            ORDER BY\n                IF(quality_error IS NULL, 0, 1),\n                transaction_date DESC,\n                amount DESC,\n                customer_id,\n                currency,\n                transaction_type\n        ) AS row_num\n\n    FROM validated\n)\n\nSELECT *,\n\n    CASE\n        WHEN quality_error IS NOT NULL\n            THEN quality_error\n\n        WHEN row_num > 1\n            THEN 'DUPLICADO'\n\n        ELSE 'VALIDO'\n    END AS quality_status\n\nFROM ranked;\n\n\n-- 2. CUARENTENA\n-- Separar registros que incumplen las reglas\n\nCREATE OR REPLACE TABLE\n`${GCP_PROJECT_ID}.banking_lab.quarantine_transactions` AS\n\nSELECT *,\n    CURRENT_TIMESTAMP() AS quarantine_date\n\nFROM `${GCP_PROJECT_ID}.banking_lab.quality_transactions`\n\nWHERE quality_status != 'VALIDO';\n\n\n-- 3. SILVER\n-- Crear estructura de almacenamiento limpio\n\nCREATE TABLE IF NOT EXISTS\n`${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n(\n    transaction_id STRING,\n    customer_id STRING,\n    amount NUMERIC,\n    currency STRING,\n    transaction_type STRING,\n    transaction_date TIMESTAMP,\n    processed_at TIMESTAMP\n)\n\nPARTITION BY DATE(transaction_date)\nCLUSTER BY customer_id, transaction_type;\n\n\n-- 4. CARGA INCREMENTAL\n-- Actualizar registros existentes e insertar nuevos\n\nMERGE\n`${GCP_PROJECT_ID}.banking_lab.silver_transactions` T\n\nUSING (\n\n    SELECT *\n    FROM `${GCP_PROJECT_ID}.banking_lab.quality_transactions`\n    WHERE quality_status = 'VALIDO'\n\n) S\n\nON T.transaction_id = S.transaction_id\n\nWHEN MATCHED\nAND S.transaction_date > T.transaction_date THEN\n\n    UPDATE SET\n        T.customer_id = S.customer_id,\n        T.amount = S.amount,\n        T.currency = S.currency,\n        T.transaction_type = S.transaction_type,\n        T.transaction_date = S.transaction_date,\n        T.processed_at = CURRENT_TIMESTAMP()\n\nWHEN NOT MATCHED THEN\n\n    INSERT (\n        transaction_id,\n        customer_id,\n        amount,\n        currency,\n        transaction_type,\n        transaction_date,\n        processed_at\n    )\n\n    VALUES (\n        S.transaction_id,\n        S.customer_id,\n        S.amount,\n        S.currency,\n        S.transaction_type,\n        S.transaction_date,\n        CURRENT_TIMESTAMP()\n    );\n\n\n-- 5. GOLD\n-- Construir indicadores de negocio\n\nCREATE OR REPLACE TABLE\n`${GCP_PROJECT_ID}.banking_lab.gold_transactions` AS\n\nSELECT\n    DATE(transaction_date, 'America/Lima') AS fecha,\n    transaction_type,\n    currency,\n\n    COUNT(*) AS total_transacciones,\n\n    COUNT(DISTINCT customer_id) AS clientes_unicos,\n\n    SUM(amount) AS monto_total,\n\n    ROUND(AVG(amount), 2) AS monto_promedio,\n\n    MAX(amount) AS monto_maximo,\n\n    MIN(amount) AS monto_minimo\n\nFROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n\nGROUP BY fecha, transaction_type, currency;\n\n\n-- 6. VALIDACIONES AUTOMATICAS\n\nASSERT (\n    SELECT COUNT(*)\n    FROM `${GCP_PROJECT_ID}.banking_lab.bronze_transactions`\n) = (\n\n    SELECT COUNTIF(quality_status = 'VALIDO')\n         + COUNTIF(quality_status != 'VALIDO')\n    FROM `${GCP_PROJECT_ID}.banking_lab.quality_transactions`\n\n) AS 'ERROR DE CONCILIACION';\n\n\nASSERT (\n\n    SELECT COUNT(*) = COUNT(DISTINCT transaction_id)\n    FROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n\n) AS 'ERROR: DUPLICADOS EN SILVER';\n\n\n-- 7. RESULTADOS DEL PIPELINE\n\nSELECT\n    quality_status,\n    COUNT(*) AS total\n\nFROM `${GCP_PROJECT_ID}.banking_lab.quality_transactions`\n\nGROUP BY quality_status\n\nORDER BY total DESC;\n\n",
+                  "useLegacySql": false
+                }
+              }
+            }
+          },
+          "result": "batch_result"
+        }
+      },
+      {
+        "validar_batch": {
+          "switch": [
+            {
+              "condition": "${\"errorResult\" in batch_result.status}",
+              "raise": "${batch_result.status.errorResult}"
+            }
+          ]
+        }
+      },
+      {
+        "ejecutar_auditoria": {
+          "call": "googleapis.bigquery.v2.jobs.insert",
+          "args": {
+            "projectId": "${GCP_PROJECT_ID}",
+            "body": {
+              "jobReference": {
+                "location": "US"
+              },
+              "configuration": {
+                "query": {
+                  "query": "\nSET @@query_label = 'pipeline:banking_batch';\n\n-- Crear tabla de auditor\u00eda persistente\nCREATE TABLE IF NOT EXISTS\n`${GCP_PROJECT_ID}.banking_lab.batch_audit`\n(\n    execution_id STRING,\n    execution_date TIMESTAMP,\n    bronze_records INT64,\n    silver_records INT64,\n    quarantine_records INT64,\n    gold_transactions INT64,\n    status STRING\n);\n\n-- Validar resultado esperado del segundo lote\nASSERT (\n    SELECT COUNT(*)\n    FROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n) = 1100 AS 'ERROR EN CARGA INCREMENTAL';\n\n-- Conciliar Silver contra Gold\nASSERT (\n    SELECT COUNT(*)\n    FROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`\n) = (\n    SELECT SUM(total_transacciones)\n    FROM `${GCP_PROJECT_ID}.banking_lab.gold_transactions`\n) AS 'ERROR DE CONCILIACION SILVER GOLD';\n\n-- Registrar ejecuci\u00f3n exitosa\nINSERT INTO `${GCP_PROJECT_ID}.banking_lab.batch_audit`\n\nSELECT\n    GENERATE_UUID(),\n    CURRENT_TIMESTAMP(),\n\n    (SELECT COUNT(*)\n     FROM `${GCP_PROJECT_ID}.banking_lab.bronze_transactions`),\n\n    (SELECT COUNT(*)\n     FROM `${GCP_PROJECT_ID}.banking_lab.silver_transactions`),\n\n    (SELECT COUNT(*)\n     FROM `${GCP_PROJECT_ID}.banking_lab.quarantine_transactions`),\n\n    (SELECT SUM(total_transacciones)\n     FROM `${GCP_PROJECT_ID}.banking_lab.gold_transactions`),\n\n    'SUCCESS';\n\n-- Mostrar auditor\u00eda\nSELECT *\nFROM `${GCP_PROJECT_ID}.banking_lab.batch_audit`\nORDER BY execution_date DESC;\n\n",
+                  "useLegacySql": false
+                }
+              }
+            }
+          },
+          "result": "audit_result"
+        }
+      },
+      {
+        "validar_auditoria": {
+          "switch": [
+            {
+              "condition": "${\"errorResult\" in audit_result.status}",
+              "raise": "${audit_result.status.errorResult}"
+            }
+          ]
+        }
+      },
+      {
+        "registrar_exito": {
+          "call": "sys.log",
+          "args": {
+            "text": "Pipeline bancario finalizado correctamente",
+            "severity": "INFO"
+          }
+        }
+      },
+      {
+        "finalizar": {
+          "return": {
+            "status": "SUCCESS",
+            "pipeline": "banking_batch"
+          }
+        }
+      }
+    ]
+  }
+}
